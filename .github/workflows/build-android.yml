@@ -41,6 +41,21 @@ jobs:
           echo "PROJECT_DIR=$(dirname "$GRADLEW")" >> "$GITHUB_ENV"
           chmod +x "$GRADLEW"
 
+      - name: Inspect guest runtime before storage migration
+        run: |
+          echo "PROJECT_DIR=$PROJECT_DIR"
+          find "$PROJECT_DIR/app/src/main/java/space/hezwin/virtual" -type f -name '*.kt' | sort
+          echo "--- engine dependency ---"
+          grep -nE 'virtualapp-engine|implementation\(project' "$PROJECT_DIR/app/build.gradle.kts" || true
+          echo "--- guest redirector ---"
+          find "$PROJECT_DIR/app/src/main/java" -name '*GuestIoRedirector*' -print
+          echo "--- app startup ---"
+          sed -n '1,150p' "$PROJECT_DIR/app/src/main/java/space/hezwin/virtual/HezwinApp.kt"
+          echo "--- launcher adapter ---"
+          sed -n '1,180p' "$PROJECT_DIR/app/src/main/java/space/hezwin/virtual/platform/AndroidHost.kt"
+          echo "--- storage runtime note ---"
+          grep -RniE 'not yet connected|redirect|VirtualCore|VActivityManager' "$PROJECT_DIR/app/src/main/java/space/hezwin/virtual" || true
+
       - name: Add public shared HEZWIN storage
         run: |
           python3 - <<'PY'
