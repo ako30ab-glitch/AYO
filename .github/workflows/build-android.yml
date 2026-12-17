@@ -166,18 +166,22 @@ jobs:
                   raise SystemExit("Could not find app-folder startup status in HomeViewModel.kt")
               source = source.replace(startup_anchor, startup_extra, 1)
 
-          # Create public folders for each game after it is added to the library.
-          add_lines = source.splitlines()
-          add_index = next((i for i, line in enumerate(add_lines) if "val installedPackages =" in line), -1)
-          if add_index < 0:
-              section_start = source.find("fun addGames")
-              print(source[section_start:section_start + 3500])
-              raise SystemExit("Could not locate installedPackages in HomeViewModel.addGames")
+          # Add the public per-game folders to the existing storage-folder setup.
+          old_storage = chr(10).join([
+              "            val externalError = runCatching { rt.appExternalFolders.ensureGame(pkg) }.exceptionOrNull()?.message",
+              "            listOfNotNull(legacyError, isolatedError, externalError).takeIf { it.isNotEmpty() }?.let {"
+          ])
+          new_storage = chr(10).join([
+              "            val externalError = runCatching { rt.appExternalFolders.ensureGame(pkg) }.exceptionOrNull()?.message",
+              "            val publicError = runCatching { publicStorage.ensureGame(pkg) }.exceptionOrNull()?.message",
+              "            listOfNotNull(legacyError, isolatedError, externalError, publicError).takeIf { it.isNotEmpty() }?.let {"
+          ])
           if "publicStorage.ensureGame(pkg)" not in source:
-              line = add_lines[add_index]
-              indent = line[:len(line) - len(line.lstrip())]
-              add_lines.insert(add_index + 1, indent + "installedPackages.forEach { pkg -> runCatching { publicStorage.ensureGame(pkg) } }")
-              source = chr(10).join(add_lines) + chr(10)
+              if old_storage not in source:
+                  section_start = source.find("fun addGames")
+                  print(source[section_start:section_start + 3500])
+                  raise SystemExit("Could not locate game storage folder block in HomeViewModel.addGames")
+              source = source.replace(old_storage, new_storage, 1)
 
           vm.write_text(source, encoding="utf-8")
 
