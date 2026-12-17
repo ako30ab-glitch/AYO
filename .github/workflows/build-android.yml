@@ -41,6 +41,40 @@ jobs:
           echo "PROJECT_DIR=$(dirname "$GRADLEW")" >> "$GITHUB_ENV"
           chmod +x "$GRADLEW"
 
+      - name: Add HEZWIN internal-to-external files copy
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          matches = list(Path("source").rglob("HomeViewModel.kt"))
+          if len(matches) != 1:
+              raise SystemExit(f"Expected exactly one HomeViewModel.kt, found {len(matches)}")
+
+          target = matches[0]
+          text = target.read_text(encoding="utf-8")
+          marker = "    init {"
+          if "HEZWIN/Horizon/files" in text:
+              print("HEZWIN files copy logic already exists; no duplicate added.")
+          else:
+              if marker not in text:
+                  raise SystemExit(f"Could not find init block in {target}")
+              snippet = """
+              // Copy HEZWIN Horizon files from internal app storage to external app-specific storage.
+              // Keep the source intact; perform the copy on a background thread.
+              val src = java.io.File(getApplication<android.app.Application>().filesDir, "HEZWIN/Horizon/files")
+              val externalRoot = getApplication<android.app.Application>().getExternalFilesDir(null)
+              if (src.isDirectory && externalRoot != null) {
+                  val dst = java.io.File(externalRoot, "HEZWIN/Horizon/files")
+                  Thread {
+                      runCatching { src.copyRecursively(dst, overwrite = true) }
+                  }.start()
+              }
+          """
+              text = text.replace(marker, marker + snippet, 1)
+              target.write_text(text, encoding="utf-8")
+              print(f"Added background copy logic to {target}")
+          PY
+
       - name: Build and test debug APK
         run: |
           cd "$PROJECT_DIR"
