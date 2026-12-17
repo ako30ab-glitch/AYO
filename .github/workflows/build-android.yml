@@ -65,7 +65,7 @@ jobs:
               index = xml.find(marker)
               if index < 0:
                   raise SystemExit("Could not find application element in AndroidManifest.xml")
-              xml = xml[:index] + permission + "\\n" + xml[index:]
+              xml = xml[:index] + permission + "\n" + xml[index:]
               manifest.write_text(xml, encoding="utf-8")
 
           helper = project / "app/src/main/java/space/hezwin/virtual/core/PublicStorage.kt"
