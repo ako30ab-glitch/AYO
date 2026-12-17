@@ -202,6 +202,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
+          import re
           from pathlib import Path
 
           project = Path(os.environ["PROJECT_DIR"])
@@ -228,9 +229,178 @@ jobs:
               'FileRecordStore(File(app.filesDir, "registry/apps.tsv"))',
               'FileRecordStore(File(publicRoot, "registry/apps.tsv"))'
           )
-          rt = rt.replace(
-              'VirtualStorage(File(requireNotNull(app.getExternalFilesDir(null)) { "HEZWIN external app storage is unavailable" }, "virtual"))',
-              'VirtualStorage(File(publicRoot, "games"))'
+          rt, storage_hits = re.subn(
+              r'(?m)^(\s*(?:val|var) storage\s*=\s*)VirtualStorage\(.*\)
+          # Remove automatic creation of Android/data and Android/obb app folders.
+          rt = rt.replace('    val appExternalFolders = AppExternalFolders(app)\n', '')
+          rt = rt.replace('import space.hezwin.virtual.core.AppExternalFolders\n', '')
+          if storage_hits != 1:
+              print("\n".join(line for line in rt.splitlines() if "VirtualStorage(" in line))
+              raise SystemExit("Could not locate the runtime VirtualStorage assignment")
+          runtime.write_text(rt, encoding="utf-8")
+
+          # Guest process uses the exact same public root; never falls back to app-specific storage.
+          ap = app.read_text(encoding="utf-8")
+          # Replace the guest-process storage assignment regardless of source formatting.
+          ap = app.read_text(encoding="utf-8")
+          if 'VirtualStorage(File(externalFiles, "virtual"))' in ap:
+              ap = ap.replace(
+                  'val storage = VirtualStorage(File(externalFiles, "virtual"))',
+                  '''if (!android.os.Environment.isExternalStorageManager()) {
+                              throw IllegalStateException("Enable All files access for HEZWIN before launching a virtual game")
+                          }
+                          val storage = VirtualStorage(File(
+                              android.os.Environment.getExternalStorageDirectory(),
+                              "Download/HezwinExport/Horizon/games"
+                          ))''',
+                  1
+              )
+          if 'VirtualStorage(File(externalFiles, "virtual"))' in ap:
+              raise SystemExit("Could not replace guest-process private storage assignment")
+          app.write_text(ap, encoding="utf-8")
+
+          # Migrate the existing guest files and app registry only after the user grants access.
+          helper.write_text("""package space.hezwin.virtual.core
+
+          import android.content.Context
+          import android.os.Environment
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.io.IOException
+
+          class PublicStorage(context: Context) {
+              private val app = context.applicationContext
+              private val root = File(Environment.getExternalStorageDirectory(), "Download/HezwinExport/Horizon")
+              private val games = File(root, "games")
+
+              data class Stats(val files: Long, val bytes: Long)
+
+              fun ensureCreated(): String {
+                  if (!Environment.isExternalStorageManager()) {
+                      throw IOException("Enable All files access for HEZWIN in Android settings.")
+                  }
+                  listOf(root, games, File(root, "registry")).forEach(::ensureDir)
+                  return root.absolutePath
+              }
+
+              fun migrateLegacy(): String {
+                  ensureCreated()
+                  val oldGames = app.getExternalFilesDir(null)?.let { File(it, "virtual") }
+                  if (oldGames != null && oldGames.isDirectory) {
+                      if (games.listFiles()?.isNotEmpty() == true) {
+                          throw IOException("Both old and new game storage contain data. Nothing was deleted; resolve the duplicate storage before continuing.")
+                      }
+                      copyTree(oldGames, games)
+                      val before = stats(oldGames)
+                      val after = stats(games)
+                      if (before != after) {
+                          throw IOException("Game data verification failed (old=${before.files}/${before.bytes}, new=${after.files}/${after.bytes}). Old data was kept.")
+                      }
+                      if (!oldGames.deleteRecursively()) {
+                          throw IOException("Public copy verified, but old game data could not be fully removed.")
+                      }
+                  }
+
+                  val oldRegistry = File(app.filesDir, "registry/apps.tsv")
+                  val newRegistry = File(root, "registry/apps.tsv")
+                  if (oldRegistry.isFile && !newRegistry.exists()) {
+                      newRegistry.parentFile?.let(::ensureDir)
+                      oldRegistry.inputStream().use { input ->
+                          FileOutputStream(newRegistry).use { output -> input.copyTo(output); output.fd.sync() }
+                      }
+                      if (oldRegistry.length() != newRegistry.length()) {
+                          newRegistry.delete()
+                          throw IOException("Registry migration verification failed; original registry was kept.")
+                      }
+                      if (!oldRegistry.delete()) {
+                          throw IOException("Registry copied, but old registry file could not be removed.")
+                      }
+                  }
+                  return root.absolutePath
+              }
+
+              fun ensureGame(pkg: String): String {
+                  require(PackageNames.isValid(pkg)) { "Invalid package name" }
+                  ensureCreated()
+                  val game = File(games, pkg)
+                  listOf(game, File(game, "data"), File(game, "cache"), File(game, "files"),
+                      File(game, "obb"), File(game, "updates"), File(game, "temp"),
+                      File(game, "databases"), File(game, "maps"), File(game, "resources"),
+                      File(game, "settings"), File(game, "logs"), File(game, "downloads")).forEach(::ensureDir)
+                  return game.absolutePath
+              }
+
+              private fun copyTree(source: File, target: File) {
+                  ensureDir(target)
+                  source.listFiles()?.forEach { child ->
+                      val out = File(target, child.name)
+                      if (child.isDirectory) copyTree(child, out) else {
+                          out.parentFile?.let(::ensureDir)
+                          FileInputStream(child).use { input ->
+                              FileOutputStream(out).use { output -> input.copyTo(output); output.fd.sync() }
+                          }
+                      }
+                  }
+              }
+
+              private fun stats(dir: File): Stats {
+                  var count = 0L
+                  var bytes = 0L
+                  dir.walkTopDown().filter { it.isFile }.forEach { count++; bytes += it.length() }
+                  return Stats(count, bytes)
+              }
+
+              private fun ensureDir(dir: File) {
+                  if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
+                      throw IOException("Cannot create public storage folder: ${dir.absolutePath}")
+                  }
+              }
+          }
+          """.replace("\n          ", "\n"), encoding="utf-8")
+
+          # Run migration and initialise game registry only after storage access is granted.
+          source = vm.read_text(encoding="utf-8")
+          source = source.replace('rt.appExternalFolders.ensureCreated().asDisplayText()', 'publicStorage.migrateLegacy()')
+          source = source.replace('rt.appExternalFolders.ensureCreated()', 'publicStorage.migrateLegacy()')
+          source = source.replace(
+              'val publicResult = runCatching { publicStorage.ensureCreated() }',
+              'val publicResult = runCatching { publicStorage.migrateLegacy() }'
+          )
+          source = source.replace(
+              'io { "Public HEZWIN storage ready: ${publicStorage.ensureCreated()}" }',
+              'io { val path = publicStorage.migrateLegacy(); games = library.games(); "Public storage ready: $path" }'
+          )
+          source = source.replace(
+              'runCatching { rt.appExternalFolders.ensureGame(pkg) }.exceptionOrNull()?.message',
+              'null'
+          )
+          source = source.replace('rt.appExternalFolders.ensureGame(report.packageName)', 'publicStorage.ensureGame(report.packageName)')
+          source = source.replace('rt.appExternalFolders.ensureGame(it.packageName)', 'publicStorage.ensureGame(it.packageName)')
+          vm.write_text(source, encoding="utf-8")
+
+          # Ensure registry and guest storage are only initialised after public access is available.
+          print("Guest data root: Download/HezwinExport/Horizon/games/<package>")
+          print("Registry root: Download/HezwinExport/Horizon/registry/apps.tsv")
+          print("Legacy data is copied, count/size checked, then deleted; mismatches preserve the old copy.")
+          PY
+
+      - name: Build and test debug APK
+        run: |
+          cd "$PROJECT_DIR"
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ayo-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+,
+              r'\1VirtualStorage(File(publicRoot, "games"))',
+              rt,
+              count=1
           )
           # Remove automatic creation of Android/data and Android/obb app folders.
           rt = rt.replace('    val appExternalFolders = AppExternalFolders(app)\n', '')
