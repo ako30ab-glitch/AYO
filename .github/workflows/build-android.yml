@@ -61,9 +61,11 @@ jobs:
           xml = manifest.read_text(encoding="utf-8")
           permission = '    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />'
           if "android.permission.MANAGE_EXTERNAL_STORAGE" not in xml:
-              xml, count = re.subn(r"(<application\\b)", permission + r"\\n\\1", xml, count=1)
-              if count != 1:
-                  raise SystemExit("Could not insert MANAGE_EXTERNAL_STORAGE permission in manifest")
+              marker = "<application"
+              index = xml.find(marker)
+              if index < 0:
+                  raise SystemExit("Could not find application element in AndroidManifest.xml")
+              xml = xml[:index] + permission + "\\n" + xml[index:]
               manifest.write_text(xml, encoding="utf-8")
 
           helper = project / "app/src/main/java/space/hezwin/virtual/core/PublicStorage.kt"
