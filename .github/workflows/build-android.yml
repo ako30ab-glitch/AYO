@@ -167,15 +167,17 @@ jobs:
               source = source.replace(startup_anchor, startup_extra, 1)
 
           # Create public folders for each game after it is added to the library.
-          add_match = re.search(r"(?m)^([ \\t]*)val installedPackages = .+$", source)
-          if not add_match:
+          add_lines = source.splitlines()
+          add_index = next((i for i, line in enumerate(add_lines) if "val installedPackages =" in line), -1)
+          if add_index < 0:
               section_start = source.find("fun addGames")
               print(source[section_start:section_start + 3500])
               raise SystemExit("Could not locate installedPackages in HomeViewModel.addGames")
           if "publicStorage.ensureGame(pkg)" not in source:
-              indent = add_match.group(1)
-              insertion = "\\n" + indent + "installedPackages.forEach { pkg -> runCatching { publicStorage.ensureGame(pkg) } }"
-              source = source[:add_match.end()] + insertion + source[add_match.end():]
+              line = add_lines[add_index]
+              indent = line[:len(line) - len(line.lstrip())]
+              add_lines.insert(add_index + 1, indent + "installedPackages.forEach { pkg -> runCatching { publicStorage.ensureGame(pkg) } }")
+              source = chr(10).join(add_lines) + chr(10)
 
           vm.write_text(source, encoding="utf-8")
 
