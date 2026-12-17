@@ -223,14 +223,18 @@ jobs:
               if anchor not in rt:
                   raise SystemExit("HezwinRuntime class declaration not found")
               rt = rt.replace(anchor, anchor + '''
-              private val publicRoot = File(Environment.getExternalStorageDirectory(), "Download/HezwinExport/Horizon")
+              private val publicRoot = File(android.os.Environment.getExternalStorageDirectory(), "Download/HezwinExport/Horizon")
           ''', 1)
           rt = rt.replace(
               'FileRecordStore(File(app.filesDir, "registry/apps.tsv"))',
               'FileRecordStore(File(publicRoot, "registry/apps.tsv"))'
           )
           rt, storage_hits = re.subn(
-              r'(?m)^(\s*(?:val|var) storage\s*=\s*)VirtualStorage\(.*\)
+              r'(?m)^(\s*(?:val|var) storage\s*=\s*)VirtualStorage\(.*\)$',
+              r'\1VirtualStorage(File(publicRoot, "games"))',
+              rt,
+              count=1
+          )
           # Remove automatic creation of Android/data and Android/obb app folders.
           rt = rt.replace('    val appExternalFolders = AppExternalFolders(app)\n', '')
           rt = rt.replace('import space.hezwin.virtual.core.AppExternalFolders\n', '')
