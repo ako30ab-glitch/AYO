@@ -166,16 +166,16 @@ jobs:
                   raise SystemExit("Could not find app-folder startup status in HomeViewModel.kt")
               source = source.replace(startup_anchor, startup_extra, 1)
 
-          # Create a separate public folder tree for every successfully added game.
-          old_external = '            val externalError = runCatching { rt.appExternalFolders.ensureGame(pkg) }.exceptionOrNull()?.message'
-          new_external = old_external + """
-                      val publicError = runCatching { publicStorage.ensureGame(pkg) }.exceptionOrNull()?.message"""
-          old_list = "            listOfNotNull(storageError, externalError).takeIf { it.isNotEmpty() }?.let {"
-          new_list = "            listOfNotNull(storageError, externalError, publicError).takeIf { it.isNotEmpty() }?.let {"
+          # Create public folders for each game after it is added to the library.
+          add_match = re.search(r"(?m)^([ \\t]*)val installedPackages = .+$", source)
+          if not add_match:
+              section_start = source.find("fun addGames")
+              print(source[section_start:section_start + 3500])
+              raise SystemExit("Could not locate installedPackages in HomeViewModel.addGames")
           if "publicStorage.ensureGame(pkg)" not in source:
-              if old_external not in source or old_list not in source:
-                  raise SystemExit("Could not find Add Game storage-folder block in HomeViewModel.kt")
-              source = source.replace(old_external, new_external, 1).replace(old_list, new_list, 1)
+              indent = add_match.group(1)
+              insertion = "\\n" + indent + "installedPackages.forEach { pkg -> runCatching { publicStorage.ensureGame(pkg) } }"
+              source = source[:add_match.end()] + insertion + source[add_match.end():]
 
           vm.write_text(source, encoding="utf-8")
 
