@@ -143,7 +143,7 @@ jobs:
                   runCatching { app.startActivity(intent) }
                       .onFailure { message = "Could not open storage permission settings: ${it.message}" }
               } else {
-                  io { "Public HEZWIN storage ready: ${publicStorage.ensureCreated()}" }
+                  io { val path = publicStorage.migrateLegacy(); rt.storage.ensureBase(); games = library.games(); games.forEach { rt.storage.ensureGame(it.packageName) }; "Public storage ready: $path" }
               }
           }
 
@@ -217,7 +217,7 @@ jobs:
 
           # Public root shared by the host runtime and VirtualApp guest process.
           rt = runtime.read_text(encoding="utf-8")
-          if 'private val publicRoot = File(Environment.getExternalStorageDirectory(), "Download/HezwinExport/Horizon")' not in rt:
+          if 'private val publicRoot = File(android.os.Environment.getExternalStorageDirectory(), "Download/HezwinExport/Horizon")' not in rt:
               anchor = "class HezwinRuntime(app: Application) {"
               if anchor not in rt:
                   raise SystemExit("HezwinRuntime class declaration not found")
@@ -369,6 +369,8 @@ jobs:
 
           # Run migration and initialise game registry only after storage access is granted.
           source = vm.read_text(encoding="utf-8")
+          source = source.replace('rt.appExternalFolders.ensureCreated().asDisplayText()', 'publicStorage.migrateLegacy()')
+          source = source.replace('rt.appExternalFolders.ensureCreated()', 'publicStorage.migrateLegacy()')
           source = source.replace(
               'val publicResult = runCatching { publicStorage.ensureCreated() }',
               'val publicResult = runCatching { publicStorage.migrateLegacy() }'
