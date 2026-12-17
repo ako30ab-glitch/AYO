@@ -41,38 +41,153 @@ jobs:
           echo "PROJECT_DIR=$(dirname "$GRADLEW")" >> "$GITHUB_ENV"
           chmod +x "$GRADLEW"
 
-      - name: Add HEZWIN internal-to-external files copy
+      - name: Add public shared HEZWIN storage
         run: |
           python3 - <<'PY'
+          import os
+          import re
           from pathlib import Path
 
-          matches = list(Path("source").rglob("HomeViewModel.kt"))
-          if len(matches) != 1:
-              raise SystemExit(f"Expected exactly one HomeViewModel.kt, found {len(matches)}")
+          project = Path(os.environ["PROJECT_DIR"])
+          manifest = project / "app/src/main/AndroidManifest.xml"
+          vm = project / "app/src/main/java/space/hezwin/virtual/ui/HomeViewModel.kt"
+          screen = project / "app/src/main/java/space/hezwin/virtual/ui/HomeScreen.kt"
+          for f in (manifest, vm, screen):
+              if not f.is_file():
+                  raise SystemExit(f"Required source file not found: {f}")
 
-          target = matches[0]
-          text = target.read_text(encoding="utf-8")
-          marker = "    init {"
-          if "HEZWIN/Horizon/files" in text:
-              print("HEZWIN files copy logic already exists; no duplicate added.")
-          else:
-              if marker not in text:
-                  raise SystemExit(f"Could not find init block in {target}")
-              snippet = """
-              // Copy HEZWIN Horizon files from internal app storage to external app-specific storage.
-              // Keep the source intact; perform the copy on a background thread.
-              val src = java.io.File(getApplication<android.app.Application>().filesDir, "HEZWIN/Horizon/files")
-              val externalRoot = getApplication<android.app.Application>().getExternalFilesDir(null)
-              if (src.isDirectory && externalRoot != null) {
-                  val dst = java.io.File(externalRoot, "HEZWIN/Horizon/files")
-                  Thread {
-                      runCatching { src.copyRecursively(dst, overwrite = true) }
-                  }.start()
+          # Android 11+ requires the user to grant all-files access for a folder
+          # directly under shared internal storage (/storage/emulated/0).
+          xml = manifest.read_text(encoding="utf-8")
+          permission = '    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />'
+          if "android.permission.MANAGE_EXTERNAL_STORAGE" not in xml:
+              xml, count = re.subn(r"(<application\\b)", permission + r"\\n\\1", xml, count=1)
+              if count != 1:
+                  raise SystemExit("Could not insert MANAGE_EXTERNAL_STORAGE permission in manifest")
+              manifest.write_text(xml, encoding="utf-8")
+
+          helper = project / "app/src/main/java/space/hezwin/virtual/core/PublicStorage.kt"
+          helper.parent.mkdir(parents=True, exist_ok=True)
+          helper.write_text("""package space.hezwin.virtual.core
+
+          import android.content.Context
+          import android.os.Environment
+          import java.io.File
+          import java.io.IOException
+
+          /**
+           * Creates user-visible per-game folders under /storage/emulated/0/HEZWIN.
+           * This is a staging/import-export workspace; it does not by itself redirect
+           * another Android package's private data or make a game run from these files.
+           */
+          class PublicStorage(context: Context) {
+              private val appContext = context.applicationContext
+              private val root = File(Environment.getExternalStorageDirectory(), "HEZWIN")
+
+              data class GamePaths(
+                  val gameRoot: String,
+                  val data: String,
+                  val obb: String,
+                  val files: String,
+                  val cache: String
+              )
+
+              @Throws(IOException::class)
+              fun ensureCreated(): String {
+                  if (!Environment.isExternalStorageManager()) {
+                      throw IOException("Allow 'All files access' for HEZWIN, then tap Storage access again.")
+                  }
+                  val horizon = File(root, "Horizon")
+                  ensureDirectory(horizon)
+                  return horizon.absolutePath
               }
+
+              @Throws(IOException::class)
+              fun ensureGame(pkg: String): GamePaths {
+                  require(PackageNames.isValid(pkg)) { "Invalid package name" }
+                  val game = File(ensureCreated(), pkg)
+                  val data = File(game, "data")
+                  val obb = File(game, "obb")
+                  val files = File(game, "files")
+                  val cache = File(game, "cache")
+                  listOf(game, data, obb, files, cache).forEach(::ensureDirectory)
+                  return GamePaths(game.absolutePath, data.absolutePath, obb.absolutePath,
+                      files.absolutePath, cache.absolutePath)
+              }
+
+              private fun ensureDirectory(dir: File) {
+                  if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
+                      throw IOException("Cannot create public HEZWIN folder: ${dir.absolutePath}")
+                  }
+              }
+          }
+          """.replace("\n          ", "\n"), encoding="utf-8")
+
+          source = vm.read_text(encoding="utf-8")
+          prop_anchor = "    private val publicWorkspace = PublicWorkspace(app)"
+          if "private val publicStorage = space.hezwin.virtual.core.PublicStorage(app)" not in source:
+              if prop_anchor not in source:
+                  raise SystemExit("Could not find PublicWorkspace property in HomeViewModel.kt")
+              source = source.replace(prop_anchor, prop_anchor + "\n    private val publicStorage = space.hezwin.virtual.core.PublicStorage(app)", 1)
+
+          method_anchor = "    fun configurePublicWorkspace(uri: Uri) = io {"
+          method = """    fun requestPublicStorageAccess() {
+              val app = getApplication<Application>()
+              if (!android.os.Environment.isExternalStorageManager()) {
+                  val intent = android.content.Intent(
+                      android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                      Uri.parse("package:${app.packageName}")
+                  ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                  runCatching { app.startActivity(intent) }
+                      .onFailure { message = "Could not open storage permission settings: ${it.message}" }
+              } else {
+                  io { "Public HEZWIN storage ready: ${publicStorage.ensureCreated()}" }
+              }
+          }
+
           """
-              text = text.replace(marker, marker + snippet, 1)
-              target.write_text(text, encoding="utf-8")
-              print(f"Added background copy logic to {target}")
+          if "fun requestPublicStorageAccess()" not in source:
+              if method_anchor not in source:
+                  raise SystemExit("Could not find public workspace methods in HomeViewModel.kt")
+              source = source.replace(method_anchor, method + method_anchor, 1)
+
+          # If permission was already granted, create the visible root folders on startup.
+          startup_anchor = '                .getOrElse { "Could not create HEZWIN app folder: ${it.message ?: it.javaClass.simpleName}" }'
+          startup_extra = startup_anchor + """
+                      .also {
+                          val publicResult = runCatching { publicStorage.ensureCreated() }
+                              .getOrElse { "Storage permission needed: ${it.message ?: it.javaClass.simpleName}" }
+                          appFolderDetails = appFolderDetails + "\\n\\nPublic shared storage: " + publicResult
+                      }"""
+          if "Public shared storage:" not in source:
+              if startup_anchor not in source:
+                  raise SystemExit("Could not find app-folder startup status in HomeViewModel.kt")
+              source = source.replace(startup_anchor, startup_extra, 1)
+
+          # Create a separate public folder tree for every successfully added game.
+          old_external = '            val externalError = runCatching { rt.appExternalFolders.ensureGame(pkg) }.exceptionOrNull()?.message'
+          new_external = old_external + """
+                      val publicError = runCatching { publicStorage.ensureGame(pkg) }.exceptionOrNull()?.message"""
+          old_list = "            listOfNotNull(storageError, externalError).takeIf { it.isNotEmpty() }?.let {"
+          new_list = "            listOfNotNull(storageError, externalError, publicError).takeIf { it.isNotEmpty() }?.let {"
+          if "publicStorage.ensureGame(pkg)" not in source:
+              if old_external not in source or old_list not in source:
+                  raise SystemExit("Could not find Add Game storage-folder block in HomeViewModel.kt")
+              source = source.replace(old_external, new_external, 1).replace(old_list, new_list, 1)
+
+          vm.write_text(source, encoding="utf-8")
+
+          ui = screen.read_text(encoding="utf-8")
+          old_button = 'TextButton(onClick = { publicFolderPicker.launch(null) }) { Text("Public folder") }'
+          new_button = 'TextButton(onClick = { vm.requestPublicStorageAccess() }) { Text("Storage access") }'
+          if new_button not in ui:
+              if old_button not in ui:
+                  raise SystemExit("Could not find Public folder button in HomeScreen.kt")
+              ui = ui.replace(old_button, new_button, 1)
+              screen.write_text(ui, encoding="utf-8")
+
+          print("Added MANAGE_EXTERNAL_STORAGE permission, storage settings action, and per-game public folders.")
+          print("Public path: /storage/emulated/0/HEZWIN/Horizon/<package>/{data,obb,files,cache}")
           PY
 
       - name: Build and test debug APK
