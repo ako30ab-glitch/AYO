@@ -33,7 +33,7 @@ jobs:
         run: |
           mkdir -p source
           unzip -q HezwinVirtualSpace-feature-hezwin-game-storage-isolation.zip -d source
-          GRADLEW="$(find source -type f -name gradlew -print -quit)"
+          GRADLEW="$(find source -maxdepth 3 -type f -name gradlew -print | sort | head -n 1)"
           if [ -z "$GRADLEW" ]; then
             echo "Could not find Gradle wrapper in the source archive."
             exit 1
